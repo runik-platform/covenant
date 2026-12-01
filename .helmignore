@@ -5,7 +5,6 @@ charts/certManager
 charts/cockroachdb
 charts/crossplane
 charts/elasticsearch
-charts/external-secrets
 charts/free-form
 charts/freeForm
 charts/gcp

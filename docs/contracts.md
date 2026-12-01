@@ -16,7 +16,8 @@ Changing an email's initial moves that principal to its new group.
 Covenant compiles and materializes these groups once, then gives each
 child only its final manifests. Children invoke the same Covenant chart but do
 not resolve the book or Lexicon, run the compiler, or invoke glyphs again. They
-own only users, initial-password resources, and their narrow Vault access.
+own only users, initial-password resources, and the access needed by those
+resources.
 Groups, authorization, clients, scopes, roles, IDPs, and authentication flows
 remain in the base Application.
 
@@ -25,6 +26,42 @@ can invoke the same chart. This is Argo CD wiring, not IAM data, and must not
 be placed in the IAM book. The base Application remains the deployment
 approval boundary; once its generated child definitions are accepted, the
 children reconcile their shards automatically.
+
+## Credential backend
+
+Set `values.credentials.backend: eso` in the Covenant deployment spell to
+generate confidential OIDC client credentials and initial passwords with
+External Secrets Operator (ESO). The default backend is `vault`. This setting
+applies to the Covenant instance and uses the existing application and principal
+contracts, including Secret names, keys, credential sinks, and temporary
+passwords.
+
+For ESO, register one existing ESO store as a book-default `secret-store`.
+For example, in the deployment spell:
+
+```yaml
+localAppendix:
+  lexicon:
+    covenant-eso:
+      type: secret-store
+      provider: aws
+      mode: cluster
+      labels:
+        default: book
+```
+
+The entry name is the store name unless `name` is set. Omit `mode` for
+namespaced SecretStores with that name in the Covenant and sink namespaces.
+Each book selects one default credential store. An IdP that reads credentials
+from Vault in an ESO deployment selects the Lexicon store with
+`provider: operator`.
+Scope access to the credential paths needed by each store and namespace.
+ESO needs the `Password` and `PushSecret` CRDs. The store must support
+`IfNotExists` writes to a secret property and reads of structured secrets.
+ESO persists each generated value under
+`covenant/<realm>/clients/<secret-name>` or
+`covenant/<realm>/principals/<secret-name>`. ESO uses its Password generator's
+defaults. Named Vault password policies apply to the Vault backend.
 
 ## IAM book
 
@@ -53,15 +90,16 @@ principalDefaults:
 
 Public definitions have no `schemaVersion`. The chart version and pinned Git
 revision version the contract. `realm.scope` defaults to `cluster`; principals
-default to active with verified email; generated credentials default to
-`simple-password-policy`. `credentialDefaults.passwordPolicy` overrides that
+default to active with verified email. For Vault, generated credentials default
+to `simple-password-policy`. `credentialDefaults.passwordPolicy` overrides that
 policy once for the realm when needed.
 
 Infrastructure selection does not live in the IAM book or application
 contracts. Covenant resolves exactly one Lexicon entry labelled
 `default: book` for `keycloak`, and resolves `secret-store` or `cert-issuer`
-the same way only when the realm needs them. Missing or ambiguous defaults fail
-the render.
+the same way only when the realm needs them. A Vault Operator store uses
+`provider: operator`; ESO stores use the provider configured in ESO. Missing
+or ambiguous defaults fail the render.
 
 Realm provider settings use the current Keycloak operator shape. Token and
 session settings are separate, and theme keys match the CRD exactly:
@@ -268,10 +306,9 @@ The expanded defaults for that contract are:
   `false`, and standard flow to `true`.
 - Client scopes start with every realm scope marked `default: true`.
   `scopes.include` and `scopes.exclude` express only exceptions.
-- A confidential client uses the book-default secret store and realm password
-  policy. Covenant generates its client secret and publishes a standard
-  `keycloak-client-<application>` Secret to the spell namespace for the
-  application ServiceAccount.
+- Covenant generates a confidential client's secret with the deployment's
+  credential backend and publishes the standard
+  `keycloak-client-<application>` Secret to the spell namespace.
 - `credentials.publish: false`, or explicit `credentials.sinks`, is needed only
   when the standard credential publication is not correct.
 

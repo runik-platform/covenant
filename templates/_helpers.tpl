@@ -89,9 +89,10 @@ runik.io/component: covenant
 {{- $type := index . 2 -}}
 {{- $chapter := default "identity" (($root.Values.chapter).name) -}}
 {{- $selector := dict "default" "book" -}}
+{{- if gt (len .) 3 -}}{{- $selector = index . 3 -}}{{- end -}}
 {{- $matches := get (include "runic-system.runic-indexer" (list (default dict $root.Values.lexicon) $selector $type $chapter) | fromJson) "results" -}}
 {{- if ne (len $matches) 1 -}}
-  {{- fail (printf "covenant: Lexicon must contain exactly one book-default %s provider for %s, got %d" $type $ref (len $matches)) -}}
+  {{- fail (printf "covenant: Lexicon must resolve exactly one %s provider for %s with selector %s, got %d" $type $ref ($selector | toJson) (len $matches)) -}}
 {{- end -}}
 {{- $resolved := deepCopy (index $matches 0) -}}
 {{- $_ := set $resolved "covenantRef" $ref -}}

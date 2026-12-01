@@ -28,6 +28,8 @@
 {{- $_ := set $realm "resourceName" (include "covenant.physical" (list $realmName (default (printf "realm-%s" $realmName) $realm.resourceName))) -}}
 
 {{- $providers := dict "identity" (include "covenant.provider" (list $root "identity" "keycloak") | fromJson) -}}
+{{- $credentialBackend := default "vault" (get (default dict $root.Values.credentials) "backend") -}}
+{{- $needsESOStore := false -}}
 {{- $credentialDefaults := default dict $index.credentialDefaults -}}
 {{- $credentialPasswordPolicy := default "simple-password-policy" $credentialDefaults.passwordPolicy -}}
 {{- with ($index.principalDefaults).initialPassword -}}
@@ -187,7 +189,15 @@
     {{- with $idp.credentials -}}
       {{- if hasKey . "providerRef" -}}{{- fail (printf "covenant: identity provider %q credentials cannot select infrastructure providerRef" $idpRef) -}}{{- end -}}
       {{- $vaultRef := "credentials" -}}
-      {{- if not (hasKey $providers $vaultRef) -}}{{- $_ := set $providers $vaultRef (include "covenant.provider" (list $root $vaultRef "secret-store") | fromJson) -}}{{- end -}}
+      {{- if not (hasKey $providers $vaultRef) -}}
+        {{- $selector := dict "default" "book" -}}
+        {{- if eq $credentialBackend "eso" -}}{{- $selector = dict "provider" "operator" -}}{{- end -}}
+        {{- $vault := include "covenant.provider" (list $root $vaultRef "secret-store" $selector) | fromJson -}}
+        {{- if and (eq $credentialBackend "eso") (ne $vault.provider "operator") -}}
+          {{- fail (printf "covenant: identity provider %q credentials require a Vault Operator store in Lexicon" $idpRef) -}}
+        {{- end -}}
+        {{- $_ := set $providers $vaultRef $vault -}}
+      {{- end -}}
       {{- $vault := get $providers $vaultRef -}}
       {{- $secretName := include "covenant.physical" (list $idpRef (default (printf "covenant-idp-%s" $idp.resourceName) .secretName)) -}}
       {{- $secretKey := default "client_secret" .secretKey -}}
@@ -216,7 +226,7 @@
 {{- range $email := keys $principalRefsByEmail | sortAlpha -}}
   {{- $principal := get $principals (get $principalRefsByEmail $email) -}}
   {{- $enabled := false -}}{{- if hasKey $principal.initialPassword "enabled" -}}{{- $enabled = $principal.initialPassword.enabled -}}{{- end -}}
-  {{- if $enabled -}}
+  {{- if and $enabled (eq $credentialBackend "vault") -}}
     {{- $shard := include "covenant.principalShard" $principal -}}
     {{- $secretName := printf "principal-password-%s" $principal.resourceName | trunc 63 | trimSuffix "-" -}}
     {{- $_ := set $identityCredentialShards $shard (append (default list (get $identityCredentialShards $shard)) $secretName) -}}
@@ -267,10 +277,20 @@
     {{- $clientRoles = append $clientRoles (dict "clientId" $clientId "roles" (get $principal.resolvedClientRoles $clientId)) -}}
   {{- end -}}
   {{- $spec := deepCopy $principal -}}
+  {{- $_ := unset $spec "credentialContext" -}}
   {{- $_ := set $spec "realmRef" $realm.resourceName -}}{{- $_ := set $spec "realmRoles" $realmRoleNames -}}{{- $_ := set $spec "groups" $groupNames -}}{{- $_ := set $spec "clientRoles" $clientRoles -}}
   {{- $_ := set $spec "realmRefKind" $realm.refKind -}}
   {{- $passwordEnabled := false -}}{{- if hasKey $principal.initialPassword "enabled" -}}{{- $passwordEnabled = $principal.initialPassword.enabled -}}{{- end -}}
   {{- if and $passwordEnabled (hasKey $identityCredentialContexts $principalShard) -}}{{- $_ := set $spec "credentialContext" (get $identityCredentialContexts $principalShard) -}}{{- end -}}
+  {{- if and $passwordEnabled (eq $credentialBackend "eso") -}}
+    {{- $needsESOStore = true -}}
+    {{- $name := printf "principal-password-%s" $principal.resourceName | trunc 63 | trimSuffix "-" -}}
+    {{- $namespace := default (default $root.Release.Namespace $root.Values.namespace) (get (default dict ($root.Values.applicationSet).destination) "namespace") -}}
+    {{- $credential := dict "name" $name "namespace" $namespace "key" "password" "remoteKey" (printf "covenant/%s/principals/%s" $realmName $name) "labels" (dict "covenant.runik.io/principal" $principalRef) -}}
+    {{- $intent := include "covenant.intent" (list (printf "credential.principal.%s" $principalRef) "eso.credential" "1" (printf "principal.%s" $principalRef) "eso-credentials" $principal.source $credential) | fromJson -}}
+    {{- $_ := set $intent "principalShard" $principalShard -}}
+    {{- $_ := set $intentGroups "identities" (append $intentGroups.identities $intent) -}}
+  {{- end -}}
   {{- $intent := include "covenant.intent" (list (printf "principal.%s" $principalRef) "keycloak.principal" "3" (printf "principal.%s" $principalRef) $realmProviderRef $principal.source $spec) | fromJson -}}
   {{- $_ := set $intent "principalShard" $principalShard -}}
   {{- $_ := set $intentGroups "identities" (append $intentGroups.identities $intent) -}}
@@ -319,6 +339,7 @@
       {{- $_ := set . "providerRef" $certificateRef -}}
     {{- end -}}
     {{- $intentType := "keycloak.oidc-client" -}}{{- if eq $type "saml" -}}{{- $intentType = "keycloak.saml-client" -}}{{- else if eq $type "serviceAccount" -}}{{- $intentType = "keycloak.service-account-client" -}}{{- end -}}
+    {{- $_ := unset $client "credentialContext" -}}
     {{- if and (eq $type "oidc") $public (hasKey $client "credentials") -}}{{- fail (printf "covenant: public client %s/%s cannot declare credentials" $applicationKey $realmName) -}}{{- end -}}
     {{- if and (ne $type "saml") (not $public) -}}
       {{- $credentials := deepCopy (default dict $client.credentials) -}}
@@ -332,9 +353,12 @@
       {{- end -}}
       {{- $_ := unset $credentials "publish" -}}
       {{- $normalizedSinks := list -}}
+      {{- $sinkNames := dict -}}
       {{- range $sink := $sinks -}}
         {{- $normalizedSink := deepCopy (default dict $sink) -}}
         {{- $sinkName := include "covenant.logical" (default $applicationKey $normalizedSink.name) -}}
+        {{- if hasKey $sinkNames $sinkName -}}{{- fail (printf "covenant: duplicate credential sink access %q" (printf "%s.%s.%s" $applicationKey $realmName $sinkName)) -}}{{- end -}}
+        {{- $_ := set $sinkNames $sinkName true -}}
         {{- $_ := set $normalizedSink "name" $sinkName -}}
         {{- $_ := set $normalizedSink "namespace" (default $application.namespace $normalizedSink.namespace) -}}
         {{- $_ := set $normalizedSink "serviceAccount" (default (include "covenant.physical" (list $applicationKey "")) $normalizedSink.serviceAccount) -}}
@@ -344,25 +368,32 @@
         {{- $normalizedSinks = append $normalizedSinks $normalizedSink -}}
       {{- end -}}
       {{- $_ := set $credentials "sinks" $normalizedSinks -}}{{- $_ := set $client "credentials" $credentials -}}
-      {{- $vaultRef := "credentials" -}}
-      {{- if not (hasKey $providers $vaultRef) -}}{{- $_ := set $providers $vaultRef (include "covenant.provider" (list $root $vaultRef "secret-store") | fromJson) -}}{{- end -}}
-      {{- $vault := get $providers $vaultRef -}}
-      {{- $sa := printf "%s-applications-%s" ($book | replace "." "-") ($vaultRef | replace "." "-") | trunc 63 | trimSuffix "-" -}}
-      {{- $_ := set $client "credentialContext" (dict "providerRef" $vaultRef "serviceAccount" $sa "role" $sa "path" (printf "/covenant/%s/clients/" $realmName)) -}}
-      {{- if not (hasKey $applicationProducerAccess $vaultRef) -}}
-        {{- $accessSpec := dict "name" $sa "namespace" (default $root.Release.Namespace $root.Values.namespace) "serviceAccount" $sa "createServiceAccount" true "paths" (list (dict "path" (printf "%s/data/covenant/%s/clients/*" $vault.secretPath $realmName) "capabilities" (list "create" "read" "update" "delete" "list")) (dict "path" (printf "%s/metadata/covenant/%s/clients/*" $vault.secretPath $realmName) "capabilities" (list "create" "read" "update" "delete" "list")) (dict "path" "sys/policies/password/*" "capabilities" (list "read" "list"))) -}}
-        {{- $_ := set $applicationProducerAccess $vaultRef $accessSpec -}}
-      {{- end -}}
-      {{- $producerName := printf "client-credentials-%s" $client.resourceName | trunc 63 | trimSuffix "-" -}}
-      {{- range $sink := $normalizedSinks -}}
-        {{- $sinkName := $sink.name -}}
-        {{- $sinkNamespace := $sink.namespace -}}
-        {{- $sinkServiceAccount := $sink.serviceAccount -}}
-        {{- $accessKey := printf "%s.%s.%s" $applicationKey $realmName $sinkName -}}
-        {{- if hasKey $applicationSinkAccess $accessKey -}}{{- fail (printf "covenant: duplicate credential sink access %q" $accessKey) -}}{{- end -}}
-        {{- $roleName := default (printf "covenant-%s-%s" $client.resourceName ($sinkName | replace "." "-")) $sink.role | trunc 63 | trimSuffix "-" -}}
-        {{- $sinkAccess := dict "name" $roleName "namespace" $sinkNamespace "serviceAccount" $sinkServiceAccount "createServiceAccount" false "paths" (list (dict "path" (printf "%s/data/covenant/%s/clients/%s" $vault.secretPath $realmName $producerName) "capabilities" (list "read")) (dict "path" (printf "%s/metadata/covenant/%s/clients/%s" $vault.secretPath $realmName $producerName) "capabilities" (list "read"))) "providerRef" $vaultRef "source" $application.source -}}
-        {{- $_ := set $applicationSinkAccess $accessKey $sinkAccess -}}
+      {{- if eq $credentialBackend "eso" -}}
+        {{- $needsESOStore = true -}}
+        {{- $name := printf "client-credentials-%s" $client.resourceName | trunc 63 | trimSuffix "-" -}}
+        {{- $credential := dict "name" $name "namespace" $root.Release.Namespace "key" "client_secret" "remoteKey" (printf "covenant/%s/clients/%s" $realmName $name) "clientId" $client.clientId "sinks" $normalizedSinks "labels" (dict "covenant.runik.io/application" $applicationKey) -}}
+        {{- $intent := include "covenant.intent" (list (printf "credential.client.%s.%s" $applicationKey $realmName) "eso.credential" "0" (printf "application.%s" $applicationKey) "eso-credentials" $application.source $credential) | fromJson -}}
+        {{- $_ := set $intentGroups "applications" (append $intentGroups.applications $intent) -}}
+      {{- else -}}
+        {{- $vaultRef := "credentials" -}}
+        {{- if not (hasKey $providers $vaultRef) -}}{{- $_ := set $providers $vaultRef (include "covenant.provider" (list $root $vaultRef "secret-store") | fromJson) -}}{{- end -}}
+        {{- $vault := get $providers $vaultRef -}}
+        {{- $sa := printf "%s-applications-%s" ($book | replace "." "-") ($vaultRef | replace "." "-") | trunc 63 | trimSuffix "-" -}}
+        {{- $_ := set $client "credentialContext" (dict "providerRef" $vaultRef "serviceAccount" $sa "role" $sa "path" (printf "/covenant/%s/clients/" $realmName)) -}}
+        {{- if not (hasKey $applicationProducerAccess $vaultRef) -}}
+          {{- $accessSpec := dict "name" $sa "namespace" (default $root.Release.Namespace $root.Values.namespace) "serviceAccount" $sa "createServiceAccount" true "paths" (list (dict "path" (printf "%s/data/covenant/%s/clients/*" $vault.secretPath $realmName) "capabilities" (list "create" "read" "update" "delete" "list")) (dict "path" (printf "%s/metadata/covenant/%s/clients/*" $vault.secretPath $realmName) "capabilities" (list "create" "read" "update" "delete" "list")) (dict "path" "sys/policies/password/*" "capabilities" (list "read" "list"))) -}}
+          {{- $_ := set $applicationProducerAccess $vaultRef $accessSpec -}}
+        {{- end -}}
+        {{- $producerName := printf "client-credentials-%s" $client.resourceName | trunc 63 | trimSuffix "-" -}}
+        {{- range $sink := $normalizedSinks -}}
+          {{- $sinkName := $sink.name -}}
+          {{- $sinkNamespace := $sink.namespace -}}
+          {{- $sinkServiceAccount := $sink.serviceAccount -}}
+          {{- $accessKey := printf "%s.%s.%s" $applicationKey $realmName $sinkName -}}
+          {{- $roleName := default (printf "covenant-%s-%s" $client.resourceName ($sinkName | replace "." "-")) $sink.role | trunc 63 | trimSuffix "-" -}}
+          {{- $sinkAccess := dict "name" $roleName "namespace" $sinkNamespace "serviceAccount" $sinkServiceAccount "createServiceAccount" false "paths" (list (dict "path" (printf "%s/data/covenant/%s/clients/%s" $vault.secretPath $realmName $producerName) "capabilities" (list "read")) (dict "path" (printf "%s/metadata/covenant/%s/clients/%s" $vault.secretPath $realmName $producerName) "capabilities" (list "read"))) "providerRef" $vaultRef "source" $application.source -}}
+          {{- $_ := set $applicationSinkAccess $accessKey $sinkAccess -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
     {{- $intent := include "covenant.intent" (list (printf "application.%s.client.%s" $applicationKey $realmName) $intentType "2" (printf "application.%s" $applicationKey) $realmProviderRef $application.source $client) | fromJson -}}
@@ -391,6 +422,11 @@
 {{- $reportIntent := include "covenant.intent" (list (printf "compile-report.%s" $realmName) "covenant.compile-report" "4" (printf "organization.%s" $organizationName) "covenant" $indexSource $reportSpec) | fromJson -}}
 {{- $_ := set $intentGroups "report" (append $intentGroups.report $reportIntent) -}}
 
+{{- if $needsESOStore -}}
+  {{- $store := include "covenant.provider" (list $root "eso-credentials" "secret-store") | fromJson -}}
+  {{- if eq $store.provider "operator" -}}{{- fail "covenant: credentials.backend eso requires the book-default secret-store to refer to an ESO store" -}}{{- end -}}
+  {{- $_ := set $providers "eso-credentials" $store -}}
+{{- end -}}
 {{- $intents := concat $intentGroups.realm $intentGroups.identities $intentGroups.applications $intentGroups.authorization $intentGroups.report -}}
 {{- dict "book" $book "organization" $organization "realm" $realm "providers" $providers "intents" $intents "applications" $applications "principalShards" $principalShards | toJson -}}
 {{- end -}}

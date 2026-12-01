@@ -42,16 +42,36 @@
 {{ include "keycloak.idp" (list $root $spec) }}
 {{- end -}}
 
+{{- define "covenant.clientSinkOutput" -}}
+{{- $secret := index . 0 -}}
+{{- $clientId := index . 1 -}}
+{{- $output := index . 2 -}}
+{{- $keys := list "client_secret" -}}
+{{- $includeClientID := true -}}
+{{- if and (hasKey $secret "includeStandardKeys") (not $secret.includeStandardKeys) -}}
+  {{- $keys = list -}}
+  {{- $includeClientID = false -}}
+{{- else if hasKey $secret "keys" -}}
+  {{- $includeClientID = has "client_id" $secret.keys -}}
+  {{- $keys = without $secret.keys "client_id" -}}
+{{- end -}}
+{{- $staticData := deepCopy (default dict $secret.staticData) -}}
+{{- if $includeClientID -}}{{- $_ := set $staticData "client_id" $clientId -}}{{- end -}}
+{{- $_ := set $output "keys" $keys -}}
+{{- $_ := set $output "staticData" $staticData -}}
+{{- end -}}
+
 {{- define "covenant.meta.principal" -}}
 {{- $root := index . 0 -}}{{- $intent := index . 1 -}}{{- $spec := $intent.spec -}}
 {{- $passwordSecret := dict -}}
 {{- $passwordEnabled := false -}}
 {{- if hasKey $spec.initialPassword "enabled" -}}{{- $passwordEnabled = $spec.initialPassword.enabled -}}{{- end -}}
 {{- if $passwordEnabled -}}
-  {{- $context := required (printf "principal %s requires credentialContext" $spec.principalRef) $spec.credentialContext -}}
   {{- $secretName := printf "principal-password-%s" $spec.resourceName | trunc 63 | trimSuffix "-" -}}
-  {{- $glyph := dict "name" $secretName "namespace" $root.Release.Namespace "path" $context.path "random" true "randomKey" "password" "keys" (list) "format" "plain" "serviceAccount" $context.serviceAccount "customRole" $context.role "passPolicyName" (default "simple-password-policy" $spec.initialPassword.passwordPolicy) "labels" (dict "covenant.runik.io/principal" $spec.principalRef) "annotations" (include "covenant.intentAnnotations" (list $intent "2") | fromJson) -}}
+  {{- with $spec.credentialContext -}}
+    {{- $glyph := dict "name" $secretName "namespace" $root.Release.Namespace "path" .path "random" true "randomKey" "password" "keys" (list) "format" "plain" "serviceAccount" .serviceAccount "customRole" .role "passPolicyName" (default "simple-password-policy" $spec.initialPassword.passwordPolicy) "labels" (dict "covenant.runik.io/principal" $spec.principalRef) "annotations" (include "covenant.intentAnnotations" (list $intent "2") | fromJson) -}}
 {{ include "vault.secret" (list $root $glyph) }}
+  {{- end -}}
   {{- $temporary := false -}}{{- if hasKey $spec.initialPassword "temporary" -}}{{- $temporary = $spec.initialPassword.temporary -}}{{- end -}}
   {{- $passwordSecret = dict "name" $secretName "key" "password" "temporary" $temporary -}}
 {{- end -}}
@@ -69,27 +89,20 @@
 {{- $public := false -}}{{- if hasKey $spec "public" -}}{{- $public = $spec.public -}}{{- end -}}
 {{- $secretName := "" -}}
 {{- if not $public -}}
-  {{- $credentials := required (printf "confidential client %s requires credentials" $spec.clientId) $spec.credentials -}}
-  {{- $context := required (printf "confidential client %s requires credentialContext" $spec.clientId) $spec.credentialContext -}}
   {{- $secretName = printf "client-credentials-%s" $spec.resourceName | trunc 63 | trimSuffix "-" -}}
+{{- end -}}
+{{- with $spec.credentialContext -}}
+  {{- $credentials := required (printf "confidential client %s requires credentials" $spec.clientId) $spec.credentials -}}
+  {{- $context := . -}}
   {{- $secretPath := printf "%s%s" $context.path $secretName -}}
   {{- $producer := dict "name" $secretName "namespace" $root.Release.Namespace "path" $context.path "random" true "randomKey" "client_secret" "keys" (list) "staticData" (dict "client_id" $spec.clientId) "format" "plain" "serviceAccount" $context.serviceAccount "customRole" $context.role "passPolicyName" (default "simple-password-policy" $credentials.passwordPolicy) "labels" (dict "covenant.runik.io/application" $spec.applicationKey) "annotations" (include "covenant.intentAnnotations" (list $intent "1") | fromJson) -}}
 {{ include "vault.secret" (list $root $producer) }}
   {{- range $sink := default list $credentials.sinks -}}
     {{- $sinkSecret := required (printf "credential sink %s requires secret" $sink.name) $sink.secret -}}
-    {{- $sinkKeys := list "client_secret" -}}
-    {{- $includeClientID := true -}}
-    {{- if and (hasKey $sinkSecret "includeStandardKeys") (not $sinkSecret.includeStandardKeys) -}}
-      {{- $sinkKeys = list -}}
-      {{- $includeClientID = false -}}
-    {{- else if hasKey $sinkSecret "keys" -}}
-      {{- $includeClientID = has "client_id" $sinkSecret.keys -}}
-      {{- $sinkKeys = without $sinkSecret.keys "client_id" -}}
-    {{- end -}}
-    {{- $sinkStaticData := deepCopy (default dict $sinkSecret.staticData) -}}
-    {{- if $includeClientID -}}{{- $_ := set $sinkStaticData "client_id" $spec.clientId -}}{{- end -}}
+    {{- $output := dict -}}
+    {{- include "covenant.clientSinkOutput" (list $sinkSecret $spec.clientId $output) -}}
     {{- $sinkAnnotations := mergeOverwrite (deepCopy (default dict $sinkSecret.annotations)) (include "covenant.intentAnnotations" (list $intent "1") | fromJson) -}}
-    {{- $sinkGlyph := dict "name" (required (printf "credential sink %s secret.name is required" $sink.name) $sinkSecret.name) "namespace" $sink.namespace "path" $secretPath "random" false "keys" $sinkKeys "staticData" $sinkStaticData "templateData" (default dict $sinkSecret.templateData) "format" (default "plain" $sinkSecret.format) "secretType" (default "Opaque" $sinkSecret.type) "serviceAccount" $sink.serviceAccount "customRole" (default (printf "covenant-%s-%s" $spec.resourceName $sink.name | trunc 63 | trimSuffix "-") $sink.role) "labels" (mergeOverwrite (dict "covenant.runik.io/application" $spec.applicationKey) (deepCopy (default dict $sinkSecret.labels))) "annotations" $sinkAnnotations -}}
+    {{- $sinkGlyph := dict "name" (required (printf "credential sink %s secret.name is required" $sink.name) $sinkSecret.name) "namespace" $sink.namespace "path" $secretPath "random" false "keys" $output.keys "staticData" $output.staticData "templateData" (default dict $sinkSecret.templateData) "format" (default "plain" $sinkSecret.format) "secretType" (default "Opaque" $sinkSecret.type) "serviceAccount" $sink.serviceAccount "customRole" (default (printf "covenant-%s-%s" $spec.resourceName $sink.name | trunc 63 | trimSuffix "-") $sink.role) "labels" (mergeOverwrite (dict "covenant.runik.io/application" $spec.applicationKey) (deepCopy (default dict $sinkSecret.labels))) "annotations" $sinkAnnotations -}}
 {{ include "vault.secret" (list $root $sinkGlyph) }}
   {{- end -}}
 {{- end -}}

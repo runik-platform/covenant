@@ -14,6 +14,7 @@
   "keycloak.service-account-client" "covenant.meta.serviceAccountClient"
   "keycloak.saml-client" "covenant.meta.samlClient"
   "vault.provider-access" "covenant.meta.providerAccess"
+  "eso.credential" "covenant.meta.esoCredential"
   "covenant.authorization-report" "covenant.meta.report"
   "covenant.compile-report" "covenant.meta.report"
   | toJson -}}
