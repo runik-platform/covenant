@@ -304,8 +304,13 @@ The expanded defaults for that contract are:
 - `type` defaults to `oidc`, `clientId` to the application key,
   `webOrigins` to the single `webUrl`, `public` to `false`, direct access to
   `false`, and standard flow to `true`.
-- Client scopes start with every realm scope marked `default: true`.
-  `scopes.include` and `scopes.exclude` express only exceptions.
+- Client scopes start with the realm scopes marked `default: true` for the
+  client's protocol. Client types `oidc` and `serviceAccount` use
+  `openid-connect`, while `saml` uses `saml`. A scope without a protocol
+  defaults to `openid-connect`. Each mapper inherits the scope's protocol
+  when omitted and must match it when specified.
+- `scopes.include` and `scopes.exclude` reference IAM scope keys of the same
+  protocol. Covenant applies exclusions before inclusions.
 - Covenant generates a confidential client's secret with the deployment's
   credential backend and publishes the standard
   `keycloak-client-<application>` Secret to the spell namespace.
@@ -337,6 +342,17 @@ covenant:
 These grants apply to the Keycloak service identity, not to application users
 or Covenant principals. Prefer the minimum read-only roles required by the
 consumer and never use `realm-admin` when narrower roles suffice.
+
+For SAML, Covenant applies defaults through each managed client's
+`defaultClientScopes`. It leaves the scope out of Keycloak's realm-wide
+defaults so that `scopes.exclude` also works when Keycloak creates the client.
+`optionalClientScopes` is invalid for SAML.
+
+EDP Keycloak Operator 1.35 and 1.36 add the requested links to new and existing
+clients and retain existing links, including built-in scopes such as
+`role_list`. A scope excluded from the compiled list stops being requested.
+Previously linked scopes remain assigned. Check the operator's reconciliation
+behavior when upgrading it.
 
 A SAML client may declare a signing certificate, while Covenant obtains the
 issuer from Lexicon. The certificate and its Secret are created in the

@@ -57,10 +57,23 @@
   {{- $principalShards = append $principalShards (include "covenant.principalShard" $principal) | uniq -}}
 {{- end -}}
 {{- $principalShards = sortAlpha $principalShards -}}
-{{- $defaultClientScopes := list -}}
+{{- $defaultClientScopes := dict "openid-connect" (list) "saml" (list) -}}
 {{- range $scopeRef, $scope := $clientScopes -}}
-  {{- $isDefault := false -}}{{- if hasKey $scope "default" -}}{{- $isDefault = $scope.default -}}{{- end -}}
-  {{- if $isDefault -}}{{- $defaultClientScopes = append $defaultClientScopes (default $scopeRef $scope.name) -}}{{- end -}}
+  {{- $protocol := default "openid-connect" $scope.protocol -}}
+  {{- if not (hasKey $defaultClientScopes $protocol) -}}
+    {{- fail (printf "covenant: realm scope %q has unsupported protocol %q" $scopeRef $protocol) -}}
+  {{- end -}}
+  {{- $_ := set $scope "protocol" $protocol -}}
+  {{- range $mapper := default list $scope.protocolMappers -}}
+    {{- $mapperProtocol := default $protocol $mapper.protocol -}}
+    {{- if ne $mapperProtocol $protocol -}}
+      {{- fail (printf "covenant: realm scope %q (%s) cannot use mapper %q (%s)" $scopeRef $protocol $mapper.name $mapperProtocol) -}}
+    {{- end -}}
+    {{- $_ := set $mapper "protocol" $mapperProtocol -}}
+  {{- end -}}
+  {{- if $scope.default -}}
+    {{- $_ := set $defaultClientScopes $protocol (append (get $defaultClientScopes $protocol) (default $scopeRef $scope.name)) -}}
+  {{- end -}}
 {{- end -}}
 
 {{/* Validate every published role target, even when no current binding uses it. */}}
@@ -179,6 +192,10 @@
   {{- $_ := set $spec "scopeName" (default $scopeRef $scope.name) -}}
   {{- $_ := set $spec "realmRef" $realm.resourceName -}}
   {{- $_ := set $spec "realmRefKind" $realm.refKind -}}
+  {{- if eq $spec.protocol "saml" -}}
+    {{/* Let Covenant attach SAML defaults so Keycloak's creation defaults cannot bypass a client's exclusions. */}}
+    {{- $_ := set $spec "default" false -}}
+  {{- end -}}
   {{- $intent := include "covenant.intent" (list (printf "client-scope.%s" $scopeRef) "keycloak.client-scope" "1" (printf "organization.%s" $organizationName) $realmProviderRef $scope.source $spec) | fromJson -}}
   {{- $_ := set $intentGroups "realm" (append $intentGroups.realm $intent) -}}
 {{- end -}}
@@ -306,6 +323,10 @@
     {{- if hasKey $client "defaultClientScopes" -}}{{- fail (printf "covenant: client %s/%s must inherit realm scopes and use scopes.include/scopes.exclude only for exceptions" $applicationKey $clientKey) -}}{{- end -}}
     {{- $type := default "oidc" $client.type -}}
     {{- if not (has $type (list "oidc" "saml" "serviceAccount")) -}}{{- fail (printf "covenant: unsupported client type %q" $type) -}}{{- end -}}
+    {{- $protocol := ternary "saml" "openid-connect" (eq $type "saml") -}}
+    {{- if and (eq $protocol "saml") (hasKey $client "optionalClientScopes") -}}
+      {{- fail (printf "covenant: SAML client %s/%s cannot declare optionalClientScopes; use scopes.include" $applicationKey $clientKey) -}}
+    {{- end -}}
     {{- $public := false -}}{{- if hasKey $client "public" -}}{{- $public = $client.public -}}{{- end -}}
     {{- $directAccess := false -}}{{- if hasKey $client "directAccess" -}}{{- $directAccess = $client.directAccess -}}{{- end -}}
     {{- $standardFlow := true -}}{{- if hasKey $client "standardFlowEnabled" -}}{{- $standardFlow = $client.standardFlowEnabled -}}{{- end -}}
@@ -313,15 +334,22 @@
     {{- $_ := set $client "type" $type -}}{{- $_ := set $client "public" $public -}}{{- $_ := set $client "directAccess" $directAccess -}}{{- $_ := set $client "standardFlowEnabled" $standardFlow -}}
     {{- $_ := set $client "applicationKey" $applicationKey -}}{{- $_ := set $client "clientKey" $clientKey -}}{{- $_ := set $client "clientId" (default $applicationKey $client.clientId) -}}{{- $_ := set $client "resourceName" (include "covenant.physical" (list (printf "%s-%s" $applicationKey $realmName) (default "" $client.resourceName))) -}}{{- $_ := set $client "realmRef" $realm.resourceName -}}{{- $_ := set $client "realmRefKind" $realm.refKind -}}
     {{- if not (hasKey $client "webOrigins") -}}{{- $_ := set $client "webOrigins" (list (required (printf "covenant: client %s/%s requires webUrl" $applicationKey $realmName) $client.webUrl)) -}}{{- end -}}
-    {{- $resolvedScopes := deepCopy $defaultClientScopes -}}
+    {{- $resolvedScopes := get $defaultClientScopes $protocol -}}
     {{- with $client.scopes -}}
-      {{- range $scopeRef := default list .exclude -}}
-        {{- $scope := required (printf "covenant: client %s/%s excludes unknown realm scope %q" $applicationKey $realmName $scopeRef) (get $clientScopes $scopeRef) -}}
-        {{- $resolvedScopes = without $resolvedScopes (default $scopeRef $scope.name) -}}
-      {{- end -}}
-      {{- range $scopeRef := default list .include -}}
-        {{- $scope := required (printf "covenant: client %s/%s includes unknown realm scope %q" $applicationKey $realmName $scopeRef) (get $clientScopes $scopeRef) -}}
-        {{- $resolvedScopes = append $resolvedScopes (default $scopeRef $scope.name) | uniq -}}
+      {{- $selection := . -}}
+      {{- range $action := list "exclude" "include" -}}
+        {{- range $scopeRef := default list (get $selection $action) -}}
+          {{- $scope := required (printf "covenant: client %s/%s cannot %s unknown realm scope %q" $applicationKey $realmName $action $scopeRef) (get $clientScopes $scopeRef) -}}
+          {{- if ne $scope.protocol $protocol -}}
+            {{- fail (printf "covenant: client %s/%s (%s) cannot %s realm scope %q (%s)" $applicationKey $realmName $protocol $action $scopeRef $scope.protocol) -}}
+          {{- end -}}
+          {{- $scopeName := default $scopeRef $scope.name -}}
+          {{- if eq $action "exclude" -}}
+            {{- $resolvedScopes = without $resolvedScopes $scopeName -}}
+          {{- else -}}
+            {{- $resolvedScopes = append $resolvedScopes $scopeName | uniq -}}
+          {{- end -}}
+        {{- end -}}
       {{- end -}}
     {{- end -}}
     {{- $_ := set $client "defaultClientScopes" $resolvedScopes -}}{{- $_ := unset $client "scopes" -}}

@@ -138,6 +138,7 @@
 {{- $clientAnnotations := include "covenant.intentAnnotations" $intent | fromJson -}}
 {{- with $spec.certificate -}}{{- $_ := set $clientAnnotations "covenant.runik.io/certificate-secret" (printf "%s/%s" .namespace .secretName) -}}{{- end -}}
 {{- $glyph := dict "name" $spec.resourceName "clientId" $spec.clientId "realmRef" $spec.realmRef "realmRefKind" $spec.realmRefKind "webUrl" $spec.webUrl "protocol" "saml" "public" true "directAccess" false "stdFlow" true "redirectUris" (default list $spec.redirectUris) "rawAttributes" (default dict $spec.attributes) "annotations" $clientAnnotations -}}
+{{- $_ := set $glyph "defaultClientScopes" $spec.defaultClientScopes -}}
 {{ include "keycloak.client" (list $root $glyph) }}
 {{- end -}}
 
